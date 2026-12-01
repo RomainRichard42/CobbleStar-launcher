@@ -1,6 +1,6 @@
 ﻿import { app, BrowserWindow, net } from 'electron'
 import { launch, MinecraftFolder, Version } from '@xmcl/core'
-import { open, readEntry, walkEntriesGenerator } from '@xmcl/unzip'
+import { open, readAllEntries, readEntry } from '@xmcl/unzip'
 import {
   fetchJavaRuntimeManifest,
   getLoaderArtifactListFor,
@@ -16,19 +16,16 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { getMinecraftAccessToken, getMinecraftAccount, getMinecraftIdentity } from './auth.js'
 import { installPackFile, packPath, removeRetiredPackFiles, replaceFile } from './pack-files.js'
-import { selectLatestModpackAsset, type ModpackAsset } from './modpack.js'
+import { resolveModpack, shouldKeepInstalledModpack, type ModpackSources } from './modpack.js'
+import { migrateLegacyPlayerResourcePacks } from './resource-packs.js'
 import { installWithAssetRecovery } from './asset-recovery.js'
-import { migrateServerPackOptions } from './resource-packs.js'
 import type { LauncherSettings } from './settings.js'
 
-export type GameConfig = {
+export type GameConfig = ModpackSources & {
   minecraftVersion: string
   fabricLoaderVersion?: string
   serverHost: string
   serverPort: number
-  modpackFeedUrl?: string
-  modpackUrl?: string
-  modpackVersion?: string
 }
 
 type GameStatus = {
@@ -77,6 +74,7 @@ async function isValidJsonFile(filePath: string) {
 }
 
 type ModrinthIndex = {
+  versionId?: string
   files: Array<{
     path: string
     hashes?: { sha1?: string; sha512?: string }
@@ -105,38 +103,23 @@ async function fetchVerifiedFile(urls: string[], hashes?: { sha1?: string; sha51
   throw lastError instanceof Error ? lastError : new Error('Impossible de télécharger le fichier demandé')
 }
 
-async function resolveModpack(config: GameConfig) {
-  if (config.modpackFeedUrl) {
-    try {
-      const response = await net.fetch(config.modpackFeedUrl, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'CobbleStar-Launcher' } })
-      if (!response.ok) throw new Error(`GitHub ${response.status}`)
-      const payload = await response.json() as { draft?: boolean; prerelease?: boolean; tag_name?: string; assets?: ModpackAsset[] } | Array<{ draft?: boolean; prerelease?: boolean; tag_name?: string; assets?: ModpackAsset[] }>
-      const releases = Array.isArray(payload) ? payload : [payload]
-      for (const release of releases) {
-        if (release.draft) continue
-        const asset = selectLatestModpackAsset(release.assets)
-        if (asset?.browser_download_url) return { url: asset.browser_download_url, version: `${release.tag_name ?? 'release'}:${asset.name}:${asset.updated_at ?? ''}` }
-      }
-    } catch (error) {
-      console.warn('[modpack] flux GitHub indisponible, utilisation de la version configurée', error)
-    }
-  }
-  return config.modpackUrl ? { url: config.modpackUrl, version: config.modpackVersion || config.modpackUrl } : null
-}
-
 async function syncModpack(window: BrowserWindow, gamePath: string, config: GameConfig) {
-  const remote = await resolveModpack(config)
-  if (!remote) return
   const markerPath = path.join(gamePath, '.cobblestar-modpack.json')
-  const desiredVersion = remote.version
+  let installedVersion: string | undefined
   let previousFiles: string[] = []
   try {
     const marker = JSON.parse(await fs.readFile(markerPath, 'utf8')) as { version?: string; files?: string[] }
-    if (marker.version === desiredVersion) return
+    installedVersion = typeof marker.version === 'string' ? marker.version : undefined
     previousFiles = Array.isArray(marker.files) ? marker.files : []
   } catch {
     // Première installation.
   }
+  const remote = await resolveModpack(config, (url, init) => net.fetch(url, init))
+  if (!remote) {
+    if (config.modpackFallbackUrl && !installedVersion) throw new Error('Le modpack CobbleStar est momentanément inaccessible.')
+    return
+  }
+  if (shouldKeepInstalledModpack(installedVersion, remote)) return
 
   report(window, { state: 'preparing', phase: 'Téléchargement du modpack CobbleStar…', progress: 74 })
   const response = await net.fetch(remote.url)
@@ -144,30 +127,37 @@ async function syncModpack(window: BrowserWindow, gamePath: string, config: Game
   const archivePath = path.join(gamePath, '.cobblestar-download.mrpack')
   await fs.writeFile(archivePath, Buffer.from(await response.arrayBuffer()))
 
-  const zip = await open(archivePath, { lazyEntries: true })
-  let index: ModrinthIndex | undefined
+  let index: ModrinthIndex
   const managedFiles: string[] = []
   try {
-    for await (const entry of walkEntriesGenerator(zip)) {
-      if (/\/$/.test(entry.fileName)) continue
-      if (entry.fileName === 'modrinth.index.json') {
-        index = JSON.parse((await readEntry(zip, entry)).toString('utf8')) as ModrinthIndex
-        continue
+    const zip = await open(archivePath, { lazyEntries: true, autoClose: false })
+    try {
+      const entries = await readAllEntries(zip)
+      const manifest = entries.find(entry => entry.fileName === 'modrinth.index.json')
+      if (!manifest) throw new Error('Le fichier modrinth.index.json manque dans le modpack.')
+      index = JSON.parse((await readEntry(zip, manifest)).toString('utf8')) as ModrinthIndex
+      if (!index || !Array.isArray(index.files)) throw new Error('Le manifeste du modpack est invalide.')
+      if (remote.fallbackPackVersion && index.versionId !== remote.fallbackPackVersion) {
+        throw new Error('Le modpack de secours ne correspond pas à la version annoncée.')
       }
-      const prefix = entry.fileName.startsWith('client-overrides/')
-        ? 'client-overrides/'
-        : entry.fileName.startsWith('overrides/') ? 'overrides/' : undefined
-      if (!prefix) continue
-      const relative = packPath(entry.fileName.slice(prefix.length))
-      await installPackFile(gamePath, relative, () => readEntry(zip, entry))
-      managedFiles.push(relative)
+
+      for (const entry of entries) {
+        if (/\/$/.test(entry.fileName)) continue
+        const prefix = entry.fileName.startsWith('client-overrides/')
+          ? 'client-overrides/'
+          : entry.fileName.startsWith('overrides/') ? 'overrides/' : undefined
+        if (!prefix) continue
+        const relative = packPath(entry.fileName.slice(prefix.length))
+        await installPackFile(gamePath, relative, () => readEntry(zip, entry))
+        managedFiles.push(relative)
+      }
+    } finally {
+      zip.close()
     }
   } finally {
-    zip.close()
     await fs.rm(archivePath, { force: true })
   }
 
-  if (!index) throw new Error('Le fichier modrinth.index.json manque dans le modpack.')
   const clientFiles = index.files.filter((file) => file.env?.client !== 'unsupported')
   let completed = 0
   for (const file of clientFiles) {
@@ -183,51 +173,7 @@ async function syncModpack(window: BrowserWindow, gamePath: string, config: Game
   }
 
   await removeRetiredPackFiles(gamePath, previousFiles, managedFiles)
-  await replaceFile(markerPath, JSON.stringify({ version: desiredVersion, files: managedFiles }, null, 2))
-}
-
-/**
- * YOSBR ne doit fournir qu'un réglage initial, jamais reprendre la main sur
- * l'échelle choisie ensuite par le joueur. Les anciens packs contenaient
- * `guiScale:0` (automatique), ce qui redevenait x3 sur beaucoup d'écrans.
- */
-async function stopYosbrFromManagingGuiScale(gamePath: string) {
-  const optionsPath = path.join(gamePath, 'config', 'yosbr', 'options.txt')
-  let options: string
-  try {
-    options = await fs.readFile(optionsPath, 'utf8')
-  } catch {
-    return
-  }
-  const newline = options.includes('\r\n') ? '\r\n' : '\n'
-  const lines = options.split(/\r?\n/)
-  const filtered = lines.filter((line) => !line.startsWith('guiScale:'))
-  if (filtered.length !== lines.length) {
-    await fs.writeFile(optionsPath, filtered.join(newline), 'utf8')
-  }
-}
-
-/**
- * Retire uniquement les trois anciens packs gérés : le serveur les envoie
- * ensemble. Les packs personnels et les réglages du joueur sont conservés.
- */
-async function ensureResourcePacksInFile(optionsPath: string) {
-  let options: string
-  try {
-    options = await fs.readFile(optionsPath, 'utf8')
-  } catch {
-    return
-  }
-
-  const migrated = migrateServerPackOptions(options)
-  if (migrated !== options) await replaceFile(optionsPath, migrated)
-}
-
-async function ensureRequiredResourcePacks(gamePath: string) {
-  await Promise.all([
-    ensureResourcePacksInFile(path.join(gamePath, 'options.txt')),
-    ensureResourcePacksInFile(path.join(gamePath, 'config', 'yosbr', 'options.txt')),
-  ])
+  await replaceFile(markerPath, JSON.stringify({ version: remote.version, files: managedFiles }, null, 2))
 }
 
 type JavaManifestFileEntry = {
@@ -412,9 +358,9 @@ export async function startGame(window: BrowserWindow, settings: LauncherSetting
 
     const javaPath = await ensureJava(window, dataPath)
     const fabricVersion = await ensureMinecraft(window, dataPath, config)
+    // YoSBR applies the shared pack defaults when no player options file exists.
     await syncModpack(window, dataPath, config)
-    await stopYosbrFromManagingGuiScale(dataPath)
-    await ensureRequiredResourcePacks(dataPath)
+    await migrateLegacyPlayerResourcePacks(dataPath)
 
     report(window, { state: 'preparing', phase: 'Démarrage de Minecraft…', progress: 94 })
 

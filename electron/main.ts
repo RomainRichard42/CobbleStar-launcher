@@ -43,6 +43,7 @@ function getGameConfig(): GameConfig {
     serverHost: configured?.serverHost?.trim() || 'play.cobblestar-mc.fr',
     serverPort: Number.isInteger(configured?.serverPort) ? Number(configured?.serverPort) : 25574,
     modpackFeedUrl: configured?.modpackFeedUrl?.trim() || undefined,
+    modpackFallbackUrl: configured?.modpackFallbackUrl?.trim() || undefined,
     modpackUrl: configured?.modpackUrl?.trim() || undefined,
     modpackVersion: configured?.modpackVersion?.trim() || undefined,
   }
